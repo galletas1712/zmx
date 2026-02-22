@@ -13,6 +13,7 @@ pub const Tag = enum(u8) {
     History = 8,
     Run = 9,
     Ack = 10,
+    AutoEnter = 11,
 };
 
 pub const Header = packed struct {
@@ -38,6 +39,7 @@ pub const Info = extern struct {
     created_at: u64,
     task_ended_at: u64,
     task_exit_code: u8,
+    auto_enter_active: u8,
 };
 
 pub fn expectedLength(data: []const u8) ?usize {

@@ -145,6 +145,8 @@ const Daemon = struct {
     task_exit_code: ?u8 = null, // null = running or n/a, set when task completes
     task_ended_at: ?u64 = null, // timestamp when task exited
     task_command: ?[]const []const u8 = null,
+    auto_enter_active: bool = false,
+    last_auto_enter_ms: i64 = 0,
 
     pub fn deinit(self: *Daemon) void {
         self.clients.deinit(self.alloc);
@@ -223,6 +225,13 @@ const Daemon = struct {
         // Mark that we've had a client init, so subsequent clients get terminal state
         self.has_had_client = true;
 
+        // Notify reattaching client about active auto-enter
+        if (self.auto_enter_active) {
+            const status = "\x1b[1;32m[zmx: auto-enter ON]\x1b[0m\r\n";
+            ipc.appendMessage(self.alloc, &client.write_buf, .Output, status) catch {};
+            client.has_pending_output = true;
+        }
+
         std.log.debug("init resize rows={d} cols={d}", .{ resize.rows, resize.cols });
     }
 
@@ -244,6 +253,23 @@ const Daemon = struct {
     pub fn handleDetach(self: *Daemon, client: *Client, i: usize) void {
         std.log.info("client detach fd={d}", .{client.socket_fd});
         _ = self.closeClient(client, i, false);
+    }
+
+    pub fn handleAutoEnter(self: *Daemon) void {
+        self.auto_enter_active = !self.auto_enter_active;
+        if (self.auto_enter_active) {
+            self.last_auto_enter_ms = std.time.milliTimestamp();
+        }
+        std.log.info("auto-enter toggled active={} session={s}", .{ self.auto_enter_active, self.session_name });
+
+        const status_msg = if (self.auto_enter_active)
+            "\r\n\x1b[1;32m[zmx: auto-enter ON]\x1b[0m\r\n"
+        else
+            "\r\n\x1b[1;31m[zmx: auto-enter OFF]\x1b[0m\r\n";
+        for (self.clients.items) |cl| {
+            ipc.appendMessage(self.alloc, &cl.write_buf, .Output, status_msg) catch {};
+            cl.has_pending_output = true;
+        }
     }
 
     pub fn handleDetachAll(self: *Daemon) void {
@@ -308,6 +334,7 @@ const Daemon = struct {
             .created_at = self.created_at,
             .task_ended_at = self.task_ended_at orelse 0,
             .task_exit_code = self.task_exit_code orelse 0,
+            .auto_enter_active = if (self.auto_enter_active) 1 else 0,
         };
         try ipc.appendMessage(self.alloc, &client.write_buf, .Info, std.mem.asBytes(&info));
         client.has_pending_output = true;
@@ -529,6 +556,10 @@ fn help() !void {
         \\  [v]ersion                      Show version information
         \\  [h]elp                         Show this help message
         \\
+        \\Keybindings (while attached):
+        \\  ctrl+\                         Detach from current session
+        \\  ctrl+e                         Toggle auto-enter for current session
+        \\
         \\Environment variables:
         \\  - SHELL                Determines which shell is used when creating a session
         \\  - ZMX_DIR              Controls which folder is used to store unix socket files (prio: 1)
@@ -555,6 +586,7 @@ const SessionEntry = struct {
     created_at: u64,
     task_ended_at: ?u64,
     task_exit_code: ?u8,
+    auto_enter_active: bool = false,
 
     fn lessThan(_: void, a: SessionEntry, b: SessionEntry) bool {
         return std.mem.order(u8, a.name, b.name) == .lt;
@@ -675,6 +707,7 @@ fn get_session_entries(alloc: std.mem.Allocator, cfg: *Cfg) !std.ArrayList(Sessi
                 .created_at = result.info.created_at,
                 .task_ended_at = result.info.task_ended_at,
                 .task_exit_code = result.info.task_exit_code,
+                .auto_enter_active = result.info.auto_enter_active != 0,
             });
         }
     }
@@ -936,9 +969,10 @@ fn attach(daemon: *Daemon) !void {
         // want to corrupt any programs that rely on it including ghostty's session restore.
         const restore_seq = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l" ++
             "\x1b[?2004l\x1b[?1004l\x1b[?1049l" ++
-            // Restore pre-attach Kitty keyboard protocol mode so Ctrl combos
+            // Pop all kitty keyboard protocol stack entries so Ctrl combos
             // return to legacy encoding in the user's outer shell.
-            "\x1b[<u" ++
+            // Apps (e.g. neovim) may push multiple levels, so pop aggressively.
+            "\x1b[<99u" ++
             "\x1b[?25h";
         _ = posix.write(posix.STDOUT_FILENO, restore_seq) catch {};
     }
@@ -1154,6 +1188,9 @@ fn clientLoop(_: *Cfg, client_sock_fd: i32) !void {
                     // Check for detach sequences (ctrl+\ as first byte or Kitty escape sequence)
                     if (buf[0] == 0x1C or isKittyCtrlBackslash(buf[0..n])) {
                         try ipc.appendMessage(alloc, &sock_write_buf, .Detach, "");
+                    } else if (buf[0] == 0x05 or isKittyCtrlE(buf[0..n])) {
+                        // Ctrl+E: toggle auto-enter for this session
+                        try ipc.appendMessage(alloc, &sock_write_buf, .AutoEnter, "");
                     } else {
                         try ipc.appendMessage(alloc, &sock_write_buf, .Input, buf[0..n]);
                     }
@@ -1297,9 +1334,28 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
             });
         }
 
-        _ = posix.poll(poll_fds.items, -1) catch |err| {
+        // Use timed poll when auto-enter is active so we can inject \r periodically
+        const auto_enter_interval_ms: i64 = 800;
+        const poll_timeout: i32 = if (daemon.auto_enter_active) blk: {
+            const now = std.time.milliTimestamp();
+            const elapsed = now - daemon.last_auto_enter_ms;
+            if (elapsed >= auto_enter_interval_ms) break :blk 0;
+            break :blk @intCast(auto_enter_interval_ms - elapsed);
+        } else -1;
+
+        _ = posix.poll(poll_fds.items, poll_timeout) catch |err| {
+            if (err == error.Interrupted) continue;
             return err;
         };
+
+        // Auto-enter: write \r to PTY when interval has elapsed
+        if (daemon.auto_enter_active) {
+            const now = std.time.milliTimestamp();
+            if (now - daemon.last_auto_enter_ms >= auto_enter_interval_ms) {
+                _ = posix.write(pty_fd, "\r") catch {};
+                daemon.last_auto_enter_ms = now;
+            }
+        }
 
         if (poll_fds.items[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL) != 0) {
             std.log.err("server socket error revents={d}", .{poll_fds.items[0].revents});
@@ -1409,6 +1465,7 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
                         .Info => try daemon.handleInfo(client),
                         .History => try daemon.handleHistory(client, &term, msg.payload),
                         .Run => try daemon.handleRun(client, pty_fd, msg.payload),
+                        .AutoEnter => daemon.handleAutoEnter(),
                         .Output, .Ack => {},
                     }
                 }
@@ -1683,6 +1740,9 @@ fn writeSessionLine(writer: *std.Io.Writer, session: SessionEntry, short: bool, 
     if (session.cmd) |cmd| {
         try writer.print("\tcmd={s}", .{cmd});
     }
+    if (session.auto_enter_active) {
+        try writer.print("\tauto_enter=on", .{});
+    }
     try writer.print("\n", .{});
 }
 
@@ -1691,6 +1751,13 @@ fn writeSessionLine(writer: *std.Io.Writer, session: SessionEntry, short: bool, 
 fn isKittyCtrlBackslash(buf: []const u8) bool {
     return std.mem.indexOf(u8, buf, "\x1b[92;5u") != null or
         std.mem.indexOf(u8, buf, "\x1b[92;5:1u") != null;
+}
+
+/// Detects Kitty keyboard protocol escape sequence for Ctrl+E
+/// 101 = 'e', 5 = ctrl modifier, :1 = key press event
+fn isKittyCtrlE(buf: []const u8) bool {
+    return std.mem.indexOf(u8, buf, "\x1b[101;5u") != null or
+        std.mem.indexOf(u8, buf, "\x1b[101;5:1u") != null;
 }
 
 fn serializeTerminalState(alloc: std.mem.Allocator, term: *ghostty_vt.Terminal) ?[]const u8 {
@@ -1768,6 +1835,15 @@ test "isKittyCtrlBackslash" {
     try std.testing.expect(!isKittyCtrlBackslash("\x1b[92;5:3u"));
     try std.testing.expect(!isKittyCtrlBackslash("\x1b[92;1u"));
     try std.testing.expect(!isKittyCtrlBackslash("garbage"));
+}
+
+test "isKittyCtrlE" {
+    try std.testing.expect(isKittyCtrlE("\x1b[101;5u"));
+    try std.testing.expect(isKittyCtrlE("\x1b[101;5:1u"));
+    try std.testing.expect(!isKittyCtrlE("\x1b[101;5:3u"));
+    try std.testing.expect(!isKittyCtrlE("\x1b[101;1u"));
+    try std.testing.expect(!isKittyCtrlE("garbage"));
+    try std.testing.expect(!isKittyCtrlE("\x1b[92;5u"));
 }
 
 test "writeSessionLine formats output for current session and short output" {
